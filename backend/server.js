@@ -1,266 +1,300 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { performance } from "node:perf_hooks";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import { GoogleGenAI } from "@google/genai";
-import axios from "axios";
+import {
+  fetchDestinationImage,
+  fetchDestinationWeather,
+} from "./services/externalServices.js";
+import {
+  DEFAULT_GEMINI_MODEL,
+  generateItineraryWithGemini,
+} from "./services/tripGenerator.js";
 
 dotenv.config();
 
-const app = express();
+function logPerformanceReport({
+  destination,
+  days,
+  model,
+  geminiDurationMs,
+  unsplashResult,
+  weatherResult,
+  jsonParseDurationMs,
+  responsePrepDurationMs,
+  totalDurationMs,
+}) {
+  const unsplashTag = unsplashResult.cacheHit
+    ? "cache hit"
+    : unsplashResult.status;
+  const weatherTag = weatherResult.cacheHit
+    ? "cache hit"
+    : weatherResult.status;
 
-app.use(cors());
-app.use(express.json());
+  console.log(
+    [
+      "PRAYAN AI PERFORMANCE REPORT",
+      `Destination: ${destination} (${days} days) | Model: ${model}`,
+      `Gemini Generation: ${geminiDurationMs.toFixed(2)} ms`,
+      `Unsplash Retrieval: ${unsplashResult.durationMs.toFixed(2)} ms (${unsplashTag})`,
+      `Weather Retrieval: ${weatherResult.durationMs.toFixed(2)} ms (${weatherTag})`,
+      `JSON Parsing: ${jsonParseDurationMs.toFixed(2)} ms`,
+      `Response Preparation: ${responsePrepDurationMs.toFixed(2)} ms`,
+      `Total Request Time: ${totalDurationMs.toFixed(2)} ms`,
+    ].join("\n")
+  );
+}
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-});
+/**
+ * Factory for the Express app to support dependency injection in automated tests
+ * while preserving zero-config startup for production (`node server.js`).
+ */
+export function createApp({
+  aiClient,
+  geminiModel = DEFAULT_GEMINI_MODEL,
+  imageFetcher = fetchDestinationImage,
+  weatherFetcher = fetchDestinationWeather,
+  itineraryGenerator = generateItineraryWithGemini,
+} = {}) {
+  const app = express();
 
-// Test Route
-app.get("/", (req, res) => {
-  res.json({
-    message: "Prayan AI Backend is Running 🚀",
+  app.use(cors({ exposedHeaders: ["Server-Timing"] }));
+  app.use(express.json());
+
+  const resolvedAiClient =
+    aiClient ||
+    new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+    });
+
+  // Health / Test Route
+  app.get("/", (req, res) => {
+    res.json({
+      message: "Prayan AI Backend is Running 🚀",
+    });
   });
-});
 
-// Generate AI Trip
-app.post("/generate-trip", async (req, res) => {
+  // Generate AI Trip (Parallel Execution + Structured Gemini Output + Caching)
+  app.post("/generate-trip", async (req, res) => {
+    const totalStart = performance.now();
+    const requestController = new AbortController();
+
+    const handleDisconnect = () => {
+      if (!res.writableEnded) {
+        requestController.abort(new Error("Client disconnected"));
+      }
+    };
+    res.on("close", handleDisconnect);
+
+    try {
+      const {
+        destination,
+        days,
+        budget,
+        adults = 1,
+        children = 0,
+        travelStyle = "",
+        hotelCategory = "",
+        transport = "",
+        meal = "",
+      } = req.body || {};
+
+      if (!destination || !String(destination).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Destination is required.",
+        });
+      }
+
+      const parsedDays = Number(days);
+      const parsedBudget = Number(budget);
+      if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Valid number of days is required.",
+        });
+      }
+
+      if (!Number.isFinite(parsedBudget) || parsedBudget <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Valid budget is required.",
+        });
+      }
+
+      const tripParams = {
+        destination: String(destination).trim(),
+        days: parsedDays,
+        budget: parsedBudget,
+        adults: Number(adults) || 1,
+        children: Number(children) || 0,
+        travelStyle,
+        hotelCategory,
+        transport,
+        meal,
+      };
+
+      // Execute Gemini itinerary generation, Unsplash image retrieval, and OpenWeatherMap lookup in parallel
+      const [geminiOutcome, unsplashOutcome, weatherOutcome] =
+        await Promise.allSettled([
+          itineraryGenerator(tripParams, {
+            aiClient: resolvedAiClient,
+            model: geminiModel,
+            signal: requestController.signal,
+          }),
+          imageFetcher(tripParams.destination, {
+            signal: requestController.signal,
+          }),
+          weatherFetcher(tripParams.destination, {
+            signal: requestController.signal,
+          }),
+        ]);
+
+      if (requestController.signal.aborted) {
+        return;
+      }
+
+      const unsplashResult =
+        unsplashOutcome.status === "fulfilled"
+          ? unsplashOutcome.value
+          : {
+              destinationImage: "",
+              durationMs: 0,
+              cacheHit: false,
+              status: "error",
+            };
+
+      const weatherResult =
+        weatherOutcome.status === "fulfilled"
+          ? weatherOutcome.value
+          : {
+              weather: {},
+              durationMs: 0,
+              cacheHit: false,
+              status: "error",
+            };
+
+      if (geminiOutcome.status === "rejected") {
+        const err = geminiOutcome.reason;
+        const totalDurationMs = performance.now() - totalStart;
+
+        logPerformanceReport({
+          destination: tripParams.destination,
+          days: tripParams.days,
+          model: geminiModel,
+          geminiDurationMs: err?.geminiDurationMs || totalDurationMs,
+          unsplashResult,
+          weatherResult,
+          jsonParseDurationMs: err?.jsonParseDurationMs || 0,
+          responsePrepDurationMs: 0,
+          totalDurationMs,
+        });
+
+        if (err?.code === "INVALID_AI_JSON" || err?.code === "INCOMPLETE_AI_DATA") {
+          return res.status(500).json({
+            success: false,
+            message: err.message,
+          });
+        }
+
+        if (err?.isRateLimit) {
+          return res.status(429).json({
+            success: false,
+            message:
+              "AI service is temporarily busy. Please wait a moment and try again.",
+          });
+        }
+
+        console.error(err);
+        return res.status(500).json({
+          success: false,
+          message: "Failed to generate trip",
+          error: err?.message || "Unknown error",
+        });
+      }
+
+      const prepStart = performance.now();
+      const { trip, model, geminiDurationMs, jsonParseDurationMs } =
+        geminiOutcome.value;
+
+      trip.destinationImage = unsplashResult.destinationImage;
+      trip.weather = weatherResult.weather;
+
+      const responsePrepDurationMs = performance.now() - prepStart;
+      const totalDurationMs = performance.now() - totalStart;
+
+      res.setHeader("Timing-Allow-Origin", "*");
+      res.setHeader(
+        "Server-Timing",
+        [
+          `gemini;dur=${geminiDurationMs.toFixed(2)}`,
+          `unsplash;dur=${unsplashResult.durationMs.toFixed(2)}`,
+          `weather;dur=${weatherResult.durationMs.toFixed(2)}`,
+          `parse;dur=${jsonParseDurationMs.toFixed(2)}`,
+          `prep;dur=${responsePrepDurationMs.toFixed(2)}`,
+          `total;dur=${totalDurationMs.toFixed(2)}`,
+        ].join(", ")
+      );
+
+      logPerformanceReport({
+        destination: tripParams.destination,
+        days: tripParams.days,
+        model,
+        geminiDurationMs,
+        unsplashResult,
+        weatherResult,
+        jsonParseDurationMs,
+        responsePrepDurationMs,
+        totalDurationMs,
+      });
+
+      return res.json({
+        success: true,
+        trip,
+      });
+    } catch (error) {
+      if (requestController.signal.aborted) {
+        return;
+      }
+      console.error(error);
+      return res.status(500).json({
+        success: false,
+        message: "Failed to generate trip",
+        error: error.message,
+      });
+    } finally {
+      res.off("close", handleDisconnect);
+    }
+  });
+
+  return app;
+}
+
+let isMainModule = false;
+if (process.argv[1]) {
   try {
-    const {
-      destination,
-      days,
-      budget,
-      adults,
-      children,
-      travelStyle,
-      hotelCategory,
-      transport,
-      meal,
-    } = req.body;
-
-    const prompt = `
-You are an expert travel planner.
-
-Generate a personalized travel itinerary.
-
-Trip Details:
-
-Destination: ${destination}
-Duration: ${days} Days
-Budget: ₹${budget}
-Adults: ${adults}
-Children: ${children}
-Travel Style: ${travelStyle}
-Hotel Category: ${hotelCategory}
-Transport: ${transport}
-Meal Preference: ${meal}
-
-IMPORTANT:
-
-Return ONLY valid JSON.
-
-Do NOT return Markdown.
-
-Do NOT return headings.
-
-Do NOT use triple backticks.
-
-Return EXACTLY in this format:
-
-{
-  "tripOverview": {
-    "destination": "${destination}",
-    "duration": "${days} Days",
-    "budget": "${budget}",
-    "travelStyle": "${travelStyle}",
-    "hotelCategory": "${hotelCategory}",
-    "transport": "${transport}",
-    "meal": "${meal}"
-  },
-
-  "itinerary": [
-    {
-      "day": 1,
-      "title": "",
-      "morning": [],
-      "afternoon": [],
-      "evening": [],
-      "night": []
-    }
-  ],
-
-  "budgetBreakdown": {
-    "hotel": "",
-    "transport": "",
-    "food": "",
-    "activities": "",
-    "miscellaneous": "",
-    "total": "${budget}"
-  },
-
-  "hotelSuggestions": [
-  {
-    "name": "",
-    "location": "",
-    "pricePerNight": "",
-    "rating": "",
-    "description": ""
-  },
-  {
-    "name": "",
-    "location": "",
-    "pricePerNight": "",
-    "rating": "",
-    "description": ""
-  },
-  {
-    "name": "",
-    "location": "",
-    "pricePerNight": "",
-    "rating": "",
-    "description": ""
+    isMainModule =
+      fs.realpathSync(process.argv[1]) ===
+      fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    isMainModule =
+      path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
   }
-],
-
-  "foodRecommendations": [
-  {
-    "name": "",
-    "cuisine": "",
-    "mustTry": "",
-    "priceRange": ""
-  },
-  {
-    "name": "",
-    "cuisine": "",
-    "mustTry": "",
-    "priceRange": ""
-  },
-  {
-    "name": "",
-    "cuisine": "",
-    "mustTry": "",
-    "priceRange": ""
-  }
-],
-
-  "travelTips": [
-  "",
-  "",
-  "",
-  "",
-  ""
-]
 }
-`;
 
-    const response = await ai.models.generateContent({
-      model: "models/gemini-flash-latest",
-      contents: prompt,
-    });
-
-    // Get AI response
-    let text = response.text.trim();
-
-    // Remove markdown if Gemini accidentally adds it
-    text = text.replace(/```json/g, "").replace(/```/g, "").trim();
-
-    // Convert JSON string into JavaScript object
-    let trip;
-
-try {
-  trip = JSON.parse(text);
-} catch (err) {
-  return res.status(500).json({
-    success: false,
-    message: "The AI returned an invalid response. Please try again.",
+if (isMainModule) {
+  if (!process.env.GEMINI_API_KEY) {
+    console.warn("WARNING: GEMINI_API_KEY is not set in environment variables.");
+  }
+  const app = createApp();
+  const PORT = process.env.PORT || 5000;
+  app.listen(PORT, () => {
+    console.log(`🚀 Server running on port ${PORT}`);
   });
 }
 
-if (
-  !trip.tripOverview ||
-  !Array.isArray(trip.itinerary) ||
-  !trip.budgetBreakdown ||
-  !Array.isArray(trip.hotelSuggestions) ||
-  !Array.isArray(trip.foodRecommendations) ||
-  !Array.isArray(trip.travelTips)
-) {
-  return res.status(500).json({
-    success: false,
-    message: "The AI returned incomplete trip data. Please try again.",
-  });
-}
-
-
-    let destinationImage = "";
-
-try {
-  const imageResponse = await axios.get(
-    "https://api.unsplash.com/search/photos",
-    {
-      params: {
-        query: destination,
-        per_page: 1,
-        orientation: "landscape",
-      },
-      headers: {
-        Authorization: `Client-ID ${process.env.UNSPLASH_ACCESS_KEY}`,
-      },
-    }
-  );
-
-  if (imageResponse.data.results.length > 0) {
-    destinationImage = imageResponse.data.results[0].urls.regular;
-  }
-
-  console.log("Destination Image:", destinationImage);
-  
-} catch (err) {
-  console.log("Unsplash Image Error:", err.message);
-}
-
-let weather = {};
-
-try {
-  const weatherResponse = await axios.get(
-    "https://api.openweathermap.org/data/2.5/weather",
-    {
-      params: {
-        q: destination,
-        appid: process.env.WEATHER_API_KEY,
-        units: "metric",
-      },
-    }
-  );
-
-  weather = {
-    temperature: weatherResponse.data.main.temp,
-    condition: weatherResponse.data.weather[0].main,
-    humidity: weatherResponse.data.main.humidity,
-    windSpeed: weatherResponse.data.wind.speed,
-  };
-} catch (err) {
-  console.log("Weather API Error:", err.message);
-}
-
-   trip.destinationImage = destinationImage;
-   trip.weather = weather;
-
-res.json({
-  success: true,
-  trip,
-}); 
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      success: false,
-      message: "Failed to generate trip",
-      error: error.message,
-    });
-  }
-});
-
-const PORT = process.env.PORT || 5000;
-
-app.listen(PORT, () => {
-  console.log(`🚀 Server running on port ${PORT}`);
-});
+export default createApp;
